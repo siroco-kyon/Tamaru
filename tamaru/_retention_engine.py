@@ -1,7 +1,8 @@
-"""Dormant retention implementation. Only isolated tests call this engine.
+"""Retention implementation.
 
-Normal app construction, collection, CLI and settings never instantiate it.
-Enabling deletion requires a future source change and deployment review.
+The identity observer runs after collection whenever the administrator enables
+a retention rule. The quarantine/purge engine runs only in the "auto" mode,
+after a collection, through RetentionService; nothing else instantiates it.
 """
 
 from __future__ import annotations
@@ -19,18 +20,31 @@ from .inventory import BASE, DAY, ScanLock, is_link, path_key, within
 from ._retention_files import _WindowsFiles, UnsafeRetentionOperation
 
 
+MIN_RETENTION_DAYS = 7
+FRESHNESS_SECONDS = 36 * 3600
+OBSERVATIONS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS observations(
+        root_id INTEGER NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
+        stable_since REAL NOT NULL,observed REAL NOT NULL,
+        PRIMARY KEY(root_id,key));
+"""
+
+
 @dataclass(frozen=True)
 class RetentionPolicy:
     retention_days: int = 30
     quarantine_days: int = 7
     max_files: int = 100
     max_bytes: int = 10 * 1024**3
-    freshness_seconds: int = 36 * 3600
+    freshness_seconds: int = FRESHNESS_SECONDS
     plan_seconds: int = 15 * 60
+    # False for rules counted from the file's modification time. Identity
+    # stability for retention_days is still required in either case.
+    check_first_seen: bool = True
 
     def __post_init__(self):
         if (
-            self.retention_days < 30
+            self.retention_days < MIN_RETENTION_DAYS
             or self.quarantine_days < 7
             or self.max_files < 1
             or self.max_bytes < 1
@@ -38,6 +52,84 @@ class RetentionPolicy:
             or not 1 <= self.plan_seconds <= 15 * 60
         ):
             raise ValueError("保持期間・退避期間・処理上限が範囲外です。")
+
+
+@contextlib.contextmanager
+def _retention_db(path):
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    try:
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+class _IdentityObserver:
+    """Records file identity (ID, times, size) without reading contents."""
+
+    def __init__(self, inventory, *, freshness_seconds=FRESHNESS_SECONDS, clock=time.time, files=None):
+        self.inventory = inventory
+        self.freshness_seconds = freshness_seconds
+        self.clock = clock
+        self.files = files or _WindowsFiles()
+        self.db_path = inventory.state / "retention.sqlite3"
+        with _retention_db(self.db_path) as db:
+            db.executescript(OBSERVATIONS_SCHEMA)
+
+    def observe(self, *, lock_held=False):
+        """Identity changes or gaps longer than the freshness window restart stability."""
+        now = self.clock()
+        with (
+            contextlib.nullcontext()
+            if lock_held
+            else ScanLock(self.inventory.state / "scan.lock"),
+            contextlib.closing(self.inventory.connect()) as source,
+            _retention_db(self.db_path) as db,
+        ):
+            roots = self.inventory.selected_roots(source)
+            ids = [r["id"] for r in roots]
+            placeholders = ",".join("?" for _ in ids) or "NULL"
+            rows = source.execute(
+                f"""SELECT f.*,r.path AS root FROM files f JOIN roots r ON r.id=f.root_id
+                WHERE f.present=1 AND f.root_id IN ({placeholders}) AND r.status='完了'
+                AND f.seen_run=r.latest_run AND f.last_seen>=? AND f.last_seen<=?""",
+                [*ids, now - self.freshness_seconds, now],
+            )
+            db.execute(
+                "CREATE TEMP TABLE observed(root_id INTEGER,key TEXT,PRIMARY KEY(root_id,key))"
+            )
+            count = 0
+            for row in rows:
+                try:
+                    fingerprint = self.files.snapshot(row["path"], row["root"])
+                except (OSError, ValueError):
+                    continue
+                encoded = json.dumps(fingerprint, sort_keys=True)
+                db.execute(
+                    """INSERT INTO observations VALUES(?,?,?,?,?)
+                    ON CONFLICT(root_id,key) DO UPDATE SET
+                    stable_since=CASE WHEN observations.fingerprint<>excluded.fingerprint
+                        OR observations.observed<? OR observations.observed>? THEN excluded.stable_since ELSE observations.stable_since END,
+                    fingerprint=excluded.fingerprint,observed=excluded.observed""",
+                    (
+                        row["root_id"],
+                        row["key"],
+                        encoded,
+                        now,
+                        now,
+                        now - self.freshness_seconds,
+                        now,
+                    ),
+                )
+                db.execute(
+                    "INSERT INTO observed VALUES(?,?)", (row["root_id"], row["key"])
+                )
+                count += 1
+            db.execute(
+                "DELETE FROM observations WHERE NOT EXISTS(SELECT 1 FROM observed x WHERE x.root_id=observations.root_id AND x.key=observations.key)"
+            )
+            return count
 
 
 class _RetentionEngine:
@@ -53,11 +145,7 @@ class _RetentionEngine:
         self.db_path = inventory.state / "retention.sqlite3"
         self._validate_quarantine()
         with self._db() as db:
-            db.executescript("""
-                CREATE TABLE IF NOT EXISTS observations(
-                    root_id INTEGER NOT NULL,key TEXT NOT NULL,fingerprint TEXT NOT NULL,
-                    stable_since REAL NOT NULL,observed REAL NOT NULL,
-                    PRIMARY KEY(root_id,key));
+            db.executescript(OBSERVATIONS_SCHEMA + """
                 CREATE TABLE IF NOT EXISTS plans(
                     id TEXT PRIMARY KEY,created REAL NOT NULL,status TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS plan_files(
@@ -107,68 +195,30 @@ class _RetentionEngine:
                 row["key"],
                 now - self.policy.freshness_seconds,
                 now,
-                now - self.policy.retention_days * DAY,
+                now - self.policy.retention_days * DAY
+                if self.policy.check_first_seen
+                else float("inf"),
             ),
         ).fetchone()
 
     def observe(self):
-        """Future opt-in baseline. No content reads; identity changes restart 30 days."""
-        now = self.clock()
-        with (
-            ScanLock(self.inventory.state / "scan.lock"),
-            contextlib.closing(self.inventory.connect()) as source,
-            self._db() as db,
-        ):
-            roots = self.inventory.selected_roots(source)
-            ids = [r["id"] for r in roots]
-            placeholders = ",".join("?" for _ in ids) or "NULL"
-            rows = source.execute(
-                f"""SELECT f.*,r.path AS root FROM files f JOIN roots r ON r.id=f.root_id
-                WHERE f.present=1 AND f.root_id IN ({placeholders}) AND r.status='完了'
-                AND f.seen_run=r.latest_run AND f.last_seen>=? AND f.last_seen<=?""",
-                [*ids, now - self.policy.freshness_seconds, now],
-            )
-            db.execute(
-                "CREATE TEMP TABLE observed(root_id INTEGER,key TEXT,PRIMARY KEY(root_id,key))"
-            )
-            count = 0
-            for row in rows:
-                try:
-                    fingerprint = self.files.snapshot(row["path"], row["root"])
-                except (OSError, ValueError):
-                    continue
-                encoded = json.dumps(fingerprint, sort_keys=True)
-                db.execute(
-                    """INSERT INTO observations VALUES(?,?,?,?,?)
-                    ON CONFLICT(root_id,key) DO UPDATE SET
-                    stable_since=CASE WHEN observations.fingerprint<>excluded.fingerprint
-                        OR observations.observed<? OR observations.observed>? THEN excluded.stable_since ELSE observations.stable_since END,
-                    fingerprint=excluded.fingerprint,observed=excluded.observed""",
-                    (
-                        row["root_id"],
-                        row["key"],
-                        encoded,
-                        now,
-                        now,
-                        now - self.policy.freshness_seconds,
-                        now,
-                    ),
-                )
-                db.execute(
-                    "INSERT INTO observed VALUES(?,?)", (row["root_id"], row["key"])
-                )
-                count += 1
-            db.execute(
-                "DELETE FROM observations WHERE NOT EXISTS(SELECT 1 FROM observed x WHERE x.root_id=observations.root_id AND x.key=observations.key)"
-            )
-            return count
+        """Opt-in baseline. No content reads; identity changes restart retention."""
+        return _IdentityObserver(
+            self.inventory,
+            freshness_seconds=self.policy.freshness_seconds,
+            clock=self.clock,
+            files=self.files,
+        ).observe()
 
-    def prepare(self, actor):
+    def prepare(self, actor, *, allowed=None, lock_held=False):
+        """allowed: optional set of (root_id, key) the caller's rule selected."""
         now = self.clock()
         cutoff = now - self.policy.retention_days * DAY
         plan = secrets.token_hex(16)
         with (
-            ScanLock(self.inventory.state / "scan.lock"),
+            contextlib.nullcontext()
+            if lock_held
+            else ScanLock(self.inventory.state / "scan.lock"),
             contextlib.closing(self.inventory.connect()) as source,
             self._db() as db,
         ):
@@ -179,6 +229,8 @@ class _RetentionEngine:
             selected = []
             total = 0
             for old in rows:
+                if allowed is not None and (old["root_id"], old["key"]) not in allowed:
+                    continue
                 current = self._current(source, old, now)
                 if not current:
                     continue
@@ -212,7 +264,9 @@ class _RetentionEngine:
         self.store.audit(actor, "retention_plan_prepared", plan)
         return {"id": plan, "count": len(selected), "bytes": total}
 
-    def quarantine_plan(self, plan, actor):
+    def quarantine_plan(self, plan, actor, *, lock_held=False):
+        if lock_held:
+            return self._quarantine_plan_locked(plan, actor)
         with ScanLock(self.inventory.state / "scan.lock"):
             return self._quarantine_plan_locked(plan, actor)
 
@@ -299,10 +353,15 @@ class _RetentionEngine:
             db.execute("UPDATE plans SET status='finished' WHERE id=?", (plan,))
         return {"moved": moved, "skipped": skipped}
 
-    def purge_due(self, actor):
+    def purge_due(self, actor, *, lock_held=False):
         self._validate_quarantine()
         now = self.clock()
-        with ScanLock(self.inventory.state / "scan.lock"), self._db() as db:
+        with (
+            contextlib.nullcontext()
+            if lock_held
+            else ScanLock(self.inventory.state / "scan.lock"),
+            self._db() as db,
+        ):
             rows = list(
                 db.execute(
                     "SELECT * FROM quarantine_files WHERE status='held' AND moved<=? LIMIT ?",

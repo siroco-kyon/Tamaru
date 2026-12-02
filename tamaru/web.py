@@ -24,6 +24,7 @@ from . import __version__
 from .inventory import Inventory, ScanLock, modification_filters
 from .jobs import Collector, DEFAULT_SCHEDULE
 from .deletion import DeletionService
+from .retention import MAX_RETENTION_DAYS, MIN_RETENTION_DAYS
 from .security import Store
 from .reports import daily_trends, storage_usage
 
@@ -64,6 +65,16 @@ class Configuration(BaseModel):
     enabled: bool = True
     time: str = Field(pattern=r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$")
     timezone: str = Field(default="Asia/Tokyo", max_length=64)
+
+
+class RetentionRule(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field(pattern=r"^(off|alert|auto)$")
+    basis: str = Field(pattern=r"^(first_seen|modified)$")
+    days: int = Field(ge=MIN_RETENTION_DAYS, le=MAX_RETENTION_DAYS)
+    excluded_roots: list[str] = Field(default_factory=list, max_length=100)
+    exclude_patterns: list[str] = Field(default_factory=list, max_length=100)
+    quarantine: str = Field(default="", max_length=1000)
 
 
 def create_app(
@@ -244,7 +255,11 @@ def create_app(
 
     @app.get("/api/deletion/status")
     def deletion_status(user=Depends(admin)):
-        return DeletionService.status()
+        # The facade (manual execution) stays disabled; auto mode is reported separately.
+        return {
+            **DeletionService.status(),
+            "auto": collector.retention.rule()["mode"] == "auto",
+        }
 
     @app.post("/api/logout")
     def logout(request: Request, response: Response, user=Depends(mutation)):
@@ -256,7 +271,11 @@ def create_app(
     @app.get("/api/summary")
     def summary(user=Depends(admin)):
         result = inventory.summary()
-        result.update(version=__version__, progress=collector.status())
+        result.update(
+            version=__version__,
+            progress=collector.status(),
+            retention=collector.retention.alert(),
+        )
         return result
 
     @app.get("/api/list")
@@ -359,6 +378,43 @@ def create_app(
             )
             store.audit(user["username"], "config_changed")
         return {"ok": True}
+
+    @app.get("/api/retention")
+    def retention_rule(user=Depends(admin)):
+        return {
+            "rule": collector.retention.rule(),
+            "alert": collector.retention.alert(),
+            "min_days": MIN_RETENTION_DAYS,
+            "max_days": MAX_RETENTION_DAYS,
+        }
+
+    @app.post("/api/retention")
+    def change_retention_rule(body: RetentionRule, user=Depends(mutation)):
+        with collector.lock:
+            if collector.running:
+                raise ValueError("収集中は削除ルールを変更できません。")
+            rule = collector.retention.save_rule(body.model_dump(), user["username"])
+        return {"rule": rule, "alert": collector.retention.alert()}
+
+    @app.get("/api/retention/candidates")
+    def retention_candidates(request: Request, user=Depends(admin)):
+        return collector.retention.candidates(safe_params(request))
+
+    @app.get("/api/retention/quarantine")
+    def retention_quarantine(user=Depends(admin)):
+        return collector.retention.quarantine()
+
+    @app.get("/api/retention/export")
+    def retention_export(request: Request, user=Depends(admin)):
+        params = safe_params(request)
+        store.audit(user["username"], "csv_export", "削除候補")
+        return StreamingResponse(
+            collector.retention.csv_chunks(params),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="Tamaru-retention-candidates.csv"'
+            },
+        )
 
     @app.post("/api/scan")
     def scan(user=Depends(mutation)):
