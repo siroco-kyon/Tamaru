@@ -15,7 +15,8 @@ let view = "browse",
   busy = false,
   refreshing = false,
   trail = [],
-  settingsTimezone = "Asia/Tokyo";
+  settingsTimezone = "Asia/Tokyo",
+  summaryRoots = [];
 const nf = new Intl.NumberFormat("ja-JP");
 const fmt = (n) => nf.format(n ?? 0);
 const pathName = (path) => path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -106,6 +107,22 @@ function params() {
     recursive: recursiveFolder ? "1" : "0",
   });
 }
+function candidateParams() {
+  return new URLSearchParams({
+    page: String(page),
+    limit: "100",
+    q: $("search").value,
+    root: $("root").value,
+    sort: $("sort").value,
+  });
+}
+function identity(r) {
+  if (r.identity === "ready")
+    return '<span class="state ready">確認済み</span>';
+  if (r.identity === "observing")
+    return `<span class="state unknown">確認中 あと${fmt(r.identity_days_left)}日</span>`;
+  return '<span class="state unknown">未観測</span>';
+}
 function navigate(rootId = "", path = "") {
   $("root").value = String(rootId);
   folder = path;
@@ -119,9 +136,23 @@ function updateTabs() {
   $("files-tab").classList.toggle("active", view === "files");
   $("folders-tab").classList.toggle("active", view === "browse");
   $("missing-tab").classList.toggle("active", view === "missing");
-  $("age").disabled = view === "missing";
+  $("candidates-tab").classList.toggle("active", view === "candidates");
+  $("quarantine-tab").classList.toggle("active", view === "quarantine");
+  const candidates = view === "candidates" || view === "quarantine";
+  $("age").disabled = view === "missing" || candidates;
+  ["unmodified-days", "modified-from", "modified-to", "modified-reset"].forEach(
+    (id) => ($(id).disabled = candidates),
+  );
+  $("candidates-note").classList.toggle("hidden", !candidates);
+  ["search", "root", "sort", "export"].forEach(
+    (id) => ($(id).disabled = view === "quarantine"),
+  );
   $("sort").querySelector('[value="age"]').textContent =
-    view === "missing" ? "初回検出が古い順" : "滞留日数が長い順";
+    view === "missing"
+      ? "初回検出が古い順"
+      : candidates
+        ? "ルール超過が長い順"
+        : "滞留日数が長い順";
   $("missing-note").classList.toggle("hidden", view !== "missing");
   $("missing-comparisons").classList.toggle("hidden", view !== "missing");
 }
@@ -155,14 +186,56 @@ function breadcrumbs(rootId) {
   );
   if (view === "files") add("ファイル一覧", () => {}, true);
   if (view === "missing") add("今回見つからない", () => {}, true);
+  if (view === "candidates") add("削除候補", () => {}, true);
+  if (view === "quarantine") add("退避中", () => {}, true);
+}
+const quarantineStates = {
+  held: "退避中",
+  moving: "移動中（要確認）",
+  review: "要確認",
+  purging: "削除中（要確認）",
+};
+async function listQuarantine(id) {
+  const d = await api("/api/retention/quarantine");
+  if (id !== requestId) return false;
+  totalPages = 1;
+  page = 1;
+  $("result-count").textContent = `${fmt(d.rows.length)}件`;
+  $("page-label").textContent = "1 / 1";
+  $("prev").disabled = true;
+  $("next").disabled = true;
+  $("thead").innerHTML =
+    '<tr><th>元の場所</th><th class="num">容量</th><th>退避日時</th><th>完全削除の予定</th><th>状態</th></tr>';
+  $("tbody").innerHTML = d.rows
+    .map(
+      (r) =>
+        `<tr><td><div class="filename">${esc(pathName(r.original_path))}</div><div class="path">${esc(r.original_path)}</div><div class="entry-detail">退避先: ${esc(r.path)}</div></td><td class="num">${bytes(r.size)}</td><td style="white-space:nowrap">${date(r.moved)}</td><td style="white-space:nowrap">${r.status === "held" && d.purges ? date(r.purge_after) + " 以降" : r.status === "held" ? "削除しない（退避のみ）" : "—"}</td><td><span class="state ${r.status === "held" ? "" : "unknown"}">${esc(quarantineStates[r.status] || r.status)}</span>${r.error ? '<div class="entry-detail">' + esc(r.error) + "</div>" : ""}</td></tr>`,
+    )
+    .join("");
+  $("empty").classList.toggle("hidden", d.rows.length !== 0);
+  $("empty").querySelector("strong").textContent = "退避中のファイルはありません";
+  $("empty").querySelector("span").textContent =
+    "「自動削除」で退避したファイルがここに表示されます。";
+  $("location-title").textContent = "退避中のファイル";
+  $("location-path").textContent = "自動削除で退避したファイル";
+  $("location-summary").textContent = `${fmt(d.rows.length)}ファイル · 合計 ${bytes(d.rows.reduce((n, r) => n + r.size, 0))}`;
+  $("candidates-note").textContent =
+    `退避先には「退避日\\対象フォルダ名\\元の相対パス」の形で、元のフォルダ構成のまま保存しています。元に戻す場合は、退避日のフォルダの中身を元の場所へ移動してください。「自動削除」では退避から${d.quarantine_days}日以上経ったファイルを次回の収集の後に完全削除し、「退避のみ」では削除しません。「要確認」は自動で再処理しません。`;
+  $("subtree-files").classList.add("hidden");
+  breadcrumbs("");
+  $("error").classList.add("hidden");
+  return true;
 }
 async function list() {
   const id = ++requestId;
+  if (view === "quarantine") return listQuarantine(id);
   if (!validUpdateRange()) return false;
   let d;
   try {
     d = await api(
-      (view === "browse" ? "/api/browse?" : "/api/list?") + params(),
+      view === "candidates"
+        ? "/api/retention/candidates?" + candidateParams()
+        : (view === "browse" ? "/api/browse?" : "/api/list?") + params(),
     );
   } catch (e) {
     lastSignature = "";
@@ -180,14 +253,18 @@ async function list() {
   $("prev").disabled = page <= 1;
   $("next").disabled = page >= totalPages;
   $("thead").innerHTML =
-    view === "missing"
+    view === "candidates"
+      ? '<tr><th>ファイル名 / フォルダ</th><th class="num">容量</th><th>ファイル更新日時</th><th class="num">未更新日数</th><th class="num">滞留日数</th><th class="num">ルール超過</th><th>同一性の確認</th></tr>'
+      : view === "missing"
       ? '<tr><th>ファイル名 / 元のフォルダ</th><th class="num">前回確認時の容量</th><th>ファイル更新日時</th><th class="num">未更新日数</th><th>最後に確認した収集</th><th>見つからなかった収集</th><th>状態</th></tr>'
       : view === "files"
         ? '<tr><th>ファイル名 / フォルダ</th><th class="num">容量</th><th>ファイル更新日時</th><th class="num">未更新日数</th><th class="num">滞留日数</th><th>初回検出</th><th>最終確認 / 状態</th></tr>'
         : '<tr><th>名前</th><th class="num">容量</th><th>ファイル更新日時</th><th class="num">未更新日数</th><th class="num">ファイル数</th><th class="num">最長滞留日数</th><th>最終確認 / 状態</th></tr>';
   $("tbody").innerHTML = d.rows
     .map((r, i) =>
-      view === "missing"
+      view === "candidates"
+        ? `<tr><td><div class="filename">${esc(r.name)}</div><div class="path" title="${esc(r.path)}">${esc(r.parent)}</div></td><td class="num" title="${fmt(r.size)} bytes">${bytes(r.size)}</td><td style="white-space:nowrap">${modifiedDate(r.mtime_ns)}</td><td class="num">${unmodified(r)}</td><td class="num"><span class="age old">${fmt(r.age)}日</span></td><td class="num">${fmt(r.over_days)}日</td><td>${identity(r)}</td></tr>`
+        : view === "missing"
         ? `<tr><td><div class="filename">${esc(r.name)}</div><div class="path" title="${esc(r.path)}">${esc(r.parent)}</div></td><td class="num" title="${fmt(r.size)} bytes">${bytes(r.size)}</td><td style="white-space:nowrap">${modifiedDate(r.mtime_ns)}</td><td class="num">${unmodified(r)}</td><td style="white-space:nowrap">${date(r.last_seen)}</td><td style="white-space:nowrap">${date(r.missing_at)}</td><td><span class="state unknown">今回見つからず</span></td></tr>`
         : view === "files"
           ? `<tr><td><div class="filename">${esc(r.name)}</div><div class="path" title="${esc(r.path)}">${esc(r.parent)}</div></td><td class="num" title="${fmt(r.size)} bytes">${bytes(r.size)}</td><td style="white-space:nowrap">${modifiedDate(r.mtime_ns)}</td><td class="num">${unmodified(r)}</td><td class="num"><span class="age ${r.age >= 30 ? "old" : ""}">${fmt(r.age)}日</span></td><td style="white-space:nowrap">${date(r.first_seen)}</td><td><div style="white-space:nowrap">${date(r.last_seen)}</div><span class="state ${r.status === "未確認" ? "unknown" : ""}">${esc(r.status)}</span></td></tr>`
@@ -211,6 +288,16 @@ async function list() {
     $("empty").querySelector("span").textContent = hadScan
       ? "検索条件を変えるか、収集結果を確認してください。"
       : "対象フォルダを設定し、「今すぐ収集」を押してください。";
+    if (view === "candidates") {
+      $("empty").querySelector("strong").textContent =
+        d.rule.mode === "off"
+          ? "削除ルールが無効です"
+          : "ルールに当てはまるファイルはありません";
+      $("empty").querySelector("span").textContent =
+        d.rule.mode === "off"
+          ? "「削除ルール」で日数と基準を設定すると、候補を確認できます。"
+          : "検索条件と対象フォルダを確認してください。";
+    }
     if (view === "missing") {
       $("empty").querySelector("strong").textContent =
         "表示できるファイルはありません";
@@ -231,7 +318,11 @@ async function list() {
       `配下 ${fmt(d.totals.count)}ファイル · ${bytes(d.totals.bytes)}${d.totals.uncertain ? " · 未確認 " + fmt(d.totals.uncertain) + "件" : ""}（現在の検索・日数条件）`;
   } else {
     $("location-title").textContent =
-      view === "missing" ? "今回見つからないファイル" : "ファイル一覧";
+      view === "missing"
+        ? "今回見つからないファイル"
+        : view === "candidates"
+          ? "削除候補（" + d.label + "）"
+          : "ファイル一覧";
     $("location-path").textContent =
       folder ||
       ($("root").value
@@ -239,6 +330,16 @@ async function list() {
         : "すべての対象フォルダ");
     $("location-summary").textContent =
       `${fmt(d.count)}ファイル · 配下の階層をまとめて表示`;
+    if (view === "candidates") {
+      $("location-summary").textContent =
+        `${fmt(d.count)}ファイル · 合計 ${bytes(d.bytes)}`;
+      $("candidates-note").textContent =
+        (d.rule.mode === "auto" || d.rule.mode === "quarantine"
+          ? "最新の収集で確認できたファイルのうち、削除ルールに当てはまるものです。同一性の確認が済んだファイルは、収集の後に元のフォルダ構成のまま退避先へ移動します（1回100ファイル・10GiBまで）。" +
+            (d.rule.mode === "auto" ? "退避から7日後に完全削除します。" : "完全削除はしません。")
+          : "最新の収集で確認できたファイルのうち、削除ルールに当てはまるものです。「アラートのみ」のため削除しません。") +
+        "「同一性の確認」は、ファイルID・作成日時・更新日時・容量がルールと同じ日数だけ変わっていないかを示します。削除はこの確認が済んだファイルだけが対象です。";
+    }
     if (view === "missing") {
       $("location-summary").textContent =
         `${fmt(d.count)}ファイル · 確認・消失の日時は収集の開始時刻です。ファイル更新日時は最後に取得した値です。前回の収集にエラーがあった場合は、最後に確認できた時点からの変化です。`;
@@ -284,7 +385,16 @@ async function refresh() {
     $("scan").textContent = busy ? "収集中…" : "今すぐ収集";
     $("scan-path").textContent = d.progress.current;
     $("scan-path").classList.toggle("hidden", !busy);
-    $("data-location").textContent = "Tamaru " + d.version + " · 調査専用";
+    $("data-location").textContent =
+      "Tamaru " +
+      d.version +
+      (d.retention && d.retention.rule.mode === "auto"
+        ? " · 自動削除が有効"
+        : d.retention && d.retention.rule.mode === "quarantine"
+          ? " · 退避のみが有効"
+          : " · 調査専用");
+    summaryRoots = d.roots;
+    renderRetentionAlert(d.retention);
     const s = d.progress.schedule;
     const j = d.progress.last_job;
     $("schedule-status").textContent =
@@ -339,6 +449,7 @@ async function refresh() {
       .join("");
     const reportSignature = JSON.stringify([
       d.totals,
+      d.retention && d.retention.evaluated_at,
       d.roots.map((r) => [r.id, r.latest_run, r.status]),
       busy,
     ]);
@@ -355,6 +466,30 @@ async function refresh() {
     refreshing = false;
   }
 }
+function renderRetentionAlert(a) {
+  const show = !!a && (a.count > 0 || !!(a.auto && (a.auto.error || a.auto.moved || a.auto.purged)));
+  $("retention-alert").classList.toggle("hidden", !show);
+  if (!show) return;
+  $("retention-alert-title").textContent =
+    `削除ルール（${a.label}）に当てはまるファイルが ${fmt(a.count)}件（${bytes(a.bytes)}）あります`;
+  const auto = a.rule.mode === "auto" || a.rule.mode === "quarantine";
+  const label = a.rule.mode === "auto" ? "自動削除" : "退避";
+  const r = a.auto;
+  $("retention-alert-detail").textContent =
+    `前回の確認から新しく当てはまったファイル: ${fmt(a.new_count)}件 · 確認日時: ${date(a.evaluated_at)}` +
+    (a.observation_error
+      ? " · 同一性を確認できませんでした: " + a.observation_error
+      : "") +
+    (!auto
+      ? " · アラートのみのため削除しません。"
+      : r
+        ? ` · ${label}（${date(r.at)}）: 退避 ${fmt(r.moved)}件` +
+          (a.rule.mode === "auto" ? ` / 完全削除 ${fmt(r.purged)}件` : "") +
+          ` / スキップ ${fmt(r.skipped + r.purge_skipped)}件` +
+          (r.remaining ? ` / 上限のため次回以降 ${fmt(r.remaining)}件` : "") +
+          (r.error ? " · " + r.error : "")
+        : ` · ${label}は次回の収集の後に行います。`);
+}
 function setView(mode) {
   view = mode;
   page = 1;
@@ -368,6 +503,9 @@ function setView(mode) {
 $("files-tab").onclick = () => setView("files");
 $("folders-tab").onclick = () => setView("browse");
 $("missing-tab").onclick = () => setView("missing");
+$("candidates-tab").onclick = () => setView("candidates");
+$("quarantine-tab").onclick = () => setView("quarantine");
+$("retention-alert-open").onclick = () => setView("candidates");
 $("subtree-files").onclick = () => {
   view = "files";
   page = 1;
@@ -439,6 +577,8 @@ $("cancel").onclick = () => {
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && !$("modal").classList.contains("hidden"))
     $("cancel").click();
+  if (e.key === "Escape" && !$("retention-modal").classList.contains("hidden"))
+    $("retention-cancel").click();
 });
 $("save").onclick = async () => {
   try {
@@ -473,16 +613,104 @@ $("scan").onclick = async () => {
 };
 $("export").onclick = () => {
   if (!validUpdateRange()) return;
-  const p = params();
+  const candidates = view === "candidates";
   const a = document.createElement("a");
-  a.href = "/api/export?" + p;
-  a.download = "Tamaru-files.csv";
+  a.href = candidates
+    ? "/api/retention/export?" + candidateParams()
+    : "/api/export?" + params();
+  a.download = candidates
+    ? "Tamaru-retention-candidates.csv"
+    : "Tamaru-files.csv";
   document.body.appendChild(a);
   a.click();
   a.remove();
   toast("現在の絞り込み条件で、全件のファイル一覧をCSV出力します。");
 };
 
+$("retention-settings").onclick = async () => {
+  try {
+    const d = await api("/api/retention");
+    const rule = d.rule;
+    $("retention-mode").value = rule.mode;
+    document
+      .querySelectorAll('[name="retention-basis"]')
+      .forEach((r) => (r.checked = r.value === rule.basis));
+    $("retention-days").value = rule.days;
+    $("retention-days").min = d.min_days;
+    $("retention-days").max = d.max_days;
+    $("retention-patterns").value = rule.exclude_patterns.join("\n");
+    $("retention-quarantine").value = rule.quarantine;
+    $("retention-quarantine-field").classList.toggle(
+      "hidden",
+      rule.mode !== "auto" && rule.mode !== "quarantine",
+    );
+    const excluded = new Set(rule.excluded_roots);
+    $("retention-roots").innerHTML =
+      summaryRoots
+        .map(
+          (r, i) =>
+            `<label><input type="checkbox" data-root="${i}" ${excluded.has(r.key) ? "" : "checked"} /> ${esc(r.path)}</label>`,
+        )
+        .join("") || '<span class="muted">対象フォルダがありません。</span>';
+    $("retention-error").textContent = "";
+    $("retention-modal").classList.remove("hidden");
+    $("retention-mode").focus();
+  } catch (e) {
+    error(e);
+  }
+};
+$("retention-mode").onchange = () =>
+  $("retention-quarantine-field").classList.toggle(
+    "hidden",
+    !["auto", "quarantine"].includes($("retention-mode").value),
+  );
+$("retention-cancel").onclick = () => {
+  $("retention-modal").classList.add("hidden");
+  $("retention-settings").focus();
+};
+$("retention-save").onclick = async () => {
+  try {
+    const basis = document.querySelector('[name="retention-basis"]:checked');
+    const mode = $("retention-mode").value;
+    if (
+      (mode === "auto" &&
+        !confirm(
+          "自動削除を有効にします。収集の後に、条件を満たしたファイルを退避先へ移動し、7日後に完全削除します。よろしいですか？",
+        )) ||
+      (mode === "quarantine" &&
+        !confirm(
+          "退避のみを有効にします。収集の後に、条件を満たしたファイルを元のフォルダ構成のまま退避先へ移動します（完全削除はしません）。よろしいですか？",
+        ))
+    )
+      return;
+    const d = await api("/api/retention", {
+      mode: $("retention-mode").value,
+      basis: basis ? basis.value : "first_seen",
+      days: Number($("retention-days").value),
+      excluded_roots: [
+        ...$("retention-roots").querySelectorAll("[data-root]"),
+      ]
+        .filter((c) => !c.checked)
+        .map((c) => summaryRoots[Number(c.dataset.root)].path),
+      exclude_patterns: $("retention-patterns").value.split(/\r?\n/),
+      quarantine: $("retention-quarantine").value,
+    });
+    $("retention-modal").classList.add("hidden");
+    renderRetentionAlert(d.alert);
+    lastSignature = "";
+    await refresh();
+    toast(
+      d.rule.mode === "off"
+        ? "削除ルールを無効にしました。"
+        : d.rule.mode === "auto" || d.rule.mode === "quarantine"
+          ? (d.rule.mode === "auto" ? "自動削除" : "退避のみ") +
+            "を有効にしました。同一性の確認が済んだファイルから、収集の後に退避します。"
+          : "削除ルールを保存しました。次回の収集から同一性の確認を行います。",
+    );
+  } catch (e) {
+    $("retention-error").textContent = e.message;
+  }
+};
 $("logout").onclick = async () => {
   try {
     await api("/api/logout", {});
@@ -600,6 +828,18 @@ const actions = {
   scan_failed: "収集失敗",
   csv_export: "CSV出力",
   folderage_import: "FolderAgeから取り込み",
+  retention_rule_changed: "削除ルール変更",
+  retention_evaluated: "削除ルールの確認",
+  retention_failed: "削除ルールの確認失敗",
+  retention_auto_skipped: "自動削除の見送り",
+  retention_auto_failed: "自動削除の中止",
+  retention_plan_prepared: "削除候補の確定",
+  retention_move_started: "退避開始",
+  retention_moved: "退避",
+  retention_move_skipped: "退避スキップ",
+  retention_purge_started: "完全削除開始",
+  retention_purged: "完全削除",
+  retention_purge_skipped: "完全削除スキップ",
 };
 $("audit-button").onclick = async () => {
   try {

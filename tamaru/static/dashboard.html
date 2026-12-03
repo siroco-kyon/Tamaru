@@ -22,7 +22,7 @@
           受け渡しフォルダにある<br />ファイルの量と経過日数を<br />ひとつの画面で確認。
         </div>
         <div class="side-bottom">
-          READ ONLY<br />ファイルの中身は読みません。<br />削除・移動は行いません。
+          ファイルの中身は読みません。<br />移動・削除は削除ルールで<br />選んだ場合だけ行います。
         </div>
       </aside>
       <main>
@@ -38,16 +38,24 @@
             <span id="current-user" class="muted"></span
             ><button id="admin-settings">管理者管理</button
             ><button id="settings">対象フォルダ設定</button
+            ><button id="retention-settings">削除ルール</button
             ><button id="scan" class="primary">今すぐ収集</button>
           </div>
         </header>
         <p id="schedule-status" class="bottom-note"></p>
         <div id="error" class="error-banner hidden" role="alert"></div>
+        <div id="retention-alert" class="retention-banner hidden" role="status">
+          <div>
+            <strong id="retention-alert-title"></strong>
+            <p id="retention-alert-detail"></p>
+          </div>
+          <button id="retention-alert-open" class="primary">候補を見る</button>
+        </div>
         <div class="notice">
           <span class="notice-icon">i</span>
           <p>
-            <strong>このツールは調査専用です。</strong>
-            既存ファイルは初回の収集で0日から記録します。30日以上の表示は目安であり、自動削除は行いません。
+            <strong>標準は調査専用です。</strong>
+            既存ファイルは初回の収集で0日から記録します。削除ルールを設定すると該当ファイルをアラートで知らせます。「退避のみ」「自動削除」を選んだ場合だけ、収集の後に条件を満たしたファイルを退避先へ移動します。「自動削除」では退避から7日後に完全削除します。
           </p>
         </div>
         <section class="stats" aria-label="全体の集計">
@@ -93,7 +101,9 @@
             <div class="tabs" aria-label="表示単位">
               <button class="active" id="folders-tab">フォルダをたどる</button
               ><button id="files-tab">全ファイル一覧</button
-              ><button id="missing-tab">今回見つからない</button>
+              ><button id="missing-tab">今回見つからない</button
+              ><button id="candidates-tab">削除候補</button
+              ><button id="quarantine-tab">退避中</button>
             </div>
             <input
               id="search"
@@ -159,6 +169,7 @@
               この配下の全ファイル
             </button>
           </div>
+          <p id="candidates-note" class="report-note hidden"></p>
           <p id="missing-note" class="report-note hidden">
             最新の収集で新たに見つからなくなったファイルです。削除・移動・名前変更の区別や、実際に削除された日時の特定はできません。
             一覧は収集のたびに更新します。この機能の追加前に見つからなくなったファイルは表示できません。
@@ -401,6 +412,74 @@
         <h2 id="audit-title">操作履歴</h2>
         <div id="audit-list"></div>
         <div class="modal-footer"><button id="close-audit">閉じる</button></div>
+      </div>
+    </div>
+    <div
+      id="retention-modal"
+      class="modal-backdrop hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="retention-title"
+    >
+      <div class="modal">
+        <h2 id="retention-title">削除ルール</h2>
+        <p class="subtitle">
+          毎日の収集の後に、ルールに当てはまるファイルを確認してアラートを出します。「退避のみ」「自動削除」では、条件を満たしたファイルを元のフォルダ構成のまま退避先へ移動します。完全削除（退避から7日後）は「自動削除」の場合だけです。
+        </p>
+        <label for="retention-mode">動作</label>
+        <select id="retention-mode">
+          <option value="off">無効</option>
+          <option value="alert">アラートのみ</option>
+          <option value="quarantine">退避のみ（削除しない）</option>
+          <option value="auto">自動削除（退避して7日後に完全削除）</option>
+        </select>
+        <label>日数の基準</label>
+        <div class="retention-basis">
+          <label
+            ><input type="radio" name="retention-basis" value="first_seen" />
+            検知から（初回検出日時）</label
+          ><label
+            ><input type="radio" name="retention-basis" value="modified" />
+            最終更新から（ファイル更新日時）</label
+          >
+        </div>
+        <label for="retention-days">日数</label>
+        <div style="display: flex; align-items: center; gap: 8px">
+          <input id="retention-days" type="number" min="7" max="3650" step="1" />
+          <span>日を超えたファイル</span>
+        </div>
+        <div id="retention-quarantine-field" class="hidden">
+          <label for="retention-quarantine">退避先のフォルダ（退避のみ・自動削除で使用）</label>
+          <input
+            id="retention-quarantine"
+            spellcheck="false"
+            placeholder="D:\Tamaru退避"
+          />
+          <p class="help">
+            収集対象と重ならない絶対パスを指定します。対象と同じドライブ（ボリューム）にある必要があります。「退避先\退避日\対象フォルダ名\元の相対パス」の形で、元のフォルダ構成のまま移動します。1回の処理は100ファイル・10GiBまでで、残りは次回以降に回します。
+          </p>
+        </div>
+        <label>ルールを適用する対象フォルダ</label>
+        <div id="retention-roots" class="retention-roots"></div>
+        <label for="retention-patterns">除外するパス（1行に1つ。* と ? を使えます）</label
+        ><textarea
+          id="retention-patterns"
+          spellcheck="false"
+          placeholder="*\保管\*&#10;*.pst"
+        ></textarea>
+        <p class="help">
+          日数は7日以上で指定します。将来の削除では、別途ファイルの同一性（ファイルID・作成日時・更新日時・容量）が同じ日数だけ変わっていないことも条件にします。同一性の確認はルールを有効にした日から始まります。
+        </p>
+        <div class="modal-footer">
+          <button id="retention-cancel">キャンセル</button
+          ><button id="retention-save" class="primary">ルールを保存</button>
+        </div>
+        <p
+          id="retention-error"
+          class="help"
+          style="color: #9b3820"
+          role="alert"
+        ></p>
       </div>
     </div>
     <div id="toast" class="toast hidden" role="status"></div>

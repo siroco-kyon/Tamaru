@@ -742,3 +742,41 @@ textarea:focus-visible {
 #current-user {
   font-size: 12px;
 }
+
+.retention-banner {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  background: #fff7e6;
+  border: 1px solid #ecd29a;
+  border-radius: 10px;
+  margin-bottom: 16px;
+  color: #6b4a0b;
+}
+.retention-banner p {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.retention-basis,
+.retention-roots {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+.retention-basis label,
+.retention-roots label {
+  margin: 0;
+  font-weight: normal;
+}
+.retention-roots {
+  max-height: 160px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.state.ready {
+  color: #17644c;
+  font-weight: bold;
+}

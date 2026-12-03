@@ -8,6 +8,7 @@ import threading
 import time
 from zoneinfo import ZoneInfo
 from .inventory import Inventory, ScanLock, is_link
+from .retention import RetentionService
 
 
 DEFAULT_SCHEDULE = {"enabled": True, "time": "02:00", "timezone": "Asia/Tokyo"}
@@ -25,6 +26,7 @@ class Collector:
         self.error = ""
         self.scheduler = None
         self.storage_warning = ""
+        self.retention = RetentionService(inventory, store)
 
     def recover(self):
         try:
@@ -159,6 +161,7 @@ class Collector:
                     status="完了" if complete else "一部未確認", finished=time.time()
                 )
                 self.store.audit(job["actor"], "scan_finished", job["status"])
+                self._evaluate_retention(job)
         except Exception as exc:
             job.update(status="失敗", finished=time.time(), error=str(exc))
             self.store.audit(job["actor"], "scan_failed", str(exc))
@@ -170,6 +173,15 @@ class Collector:
                     self.error = job.get("error", job["status"])
                     self.running = False
                     self.current = None
+
+    def _evaluate_retention(self, job):
+        """Retention rule check (and auto deletion). Never fails the collection."""
+        try:
+            self.retention.after_collection(
+                job["actor"], lock_held=True, complete=job["status"] == "完了"
+            )
+        except Exception as exc:
+            self.store.audit(job["actor"], "retention_failed", str(exc))
 
     def tick(self, now=None):
         schedule = self.store.get("schedule", DEFAULT_SCHEDULE)
