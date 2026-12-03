@@ -209,7 +209,7 @@ async function listQuarantine(id) {
   $("tbody").innerHTML = d.rows
     .map(
       (r) =>
-        `<tr><td><div class="filename">${esc(pathName(r.original_path))}</div><div class="path" title="${esc(r.path)}">${esc(r.original_path)}</div></td><td class="num">${bytes(r.size)}</td><td style="white-space:nowrap">${date(r.moved)}</td><td style="white-space:nowrap">${r.status === "held" ? date(r.purge_after) + " 以降" : "—"}</td><td><span class="state ${r.status === "held" ? "" : "unknown"}">${esc(quarantineStates[r.status] || r.status)}</span>${r.error ? '<div class="entry-detail">' + esc(r.error) + "</div>" : ""}</td></tr>`,
+        `<tr><td><div class="filename">${esc(pathName(r.original_path))}</div><div class="path">${esc(r.original_path)}</div><div class="entry-detail">退避先: ${esc(r.path)}</div></td><td class="num">${bytes(r.size)}</td><td style="white-space:nowrap">${date(r.moved)}</td><td style="white-space:nowrap">${r.status === "held" && d.purges ? date(r.purge_after) + " 以降" : r.status === "held" ? "削除しない（退避のみ）" : "—"}</td><td><span class="state ${r.status === "held" ? "" : "unknown"}">${esc(quarantineStates[r.status] || r.status)}</span>${r.error ? '<div class="entry-detail">' + esc(r.error) + "</div>" : ""}</td></tr>`,
     )
     .join("");
   $("empty").classList.toggle("hidden", d.rows.length !== 0);
@@ -220,7 +220,7 @@ async function listQuarantine(id) {
   $("location-path").textContent = "自動削除で退避したファイル";
   $("location-summary").textContent = `${fmt(d.rows.length)}ファイル · 合計 ${bytes(d.rows.reduce((n, r) => n + r.size, 0))}`;
   $("candidates-note").textContent =
-    `退避から${d.quarantine_days}日以上経ったファイルは、次回の収集の後に完全削除します。元に戻す場合は、完全削除の前に退避先から元の場所へ手作業で戻してください（退避先のフォルダ名は台帳のIDです）。「要確認」は自動で再処理しません。`;
+    `退避先には「退避日\\対象フォルダ名\\元の相対パス」の形で、元のフォルダ構成のまま保存しています。元に戻す場合は、退避日のフォルダの中身を元の場所へ移動してください。「自動削除」では退避から${d.quarantine_days}日以上経ったファイルを次回の収集の後に完全削除し、「退避のみ」では削除しません。「要確認」は自動で再処理しません。`;
   $("subtree-files").classList.add("hidden");
   breadcrumbs("");
   $("error").classList.add("hidden");
@@ -334,8 +334,9 @@ async function list() {
       $("location-summary").textContent =
         `${fmt(d.count)}ファイル · 合計 ${bytes(d.bytes)}`;
       $("candidates-note").textContent =
-        (d.rule.mode === "auto"
-          ? "最新の収集で確認できたファイルのうち、削除ルールに当てはまるものです。「自動削除」が有効なため、同一性の確認が済んだファイルは収集の後に退避先へ移動します（1回100ファイル・10GiBまで）。"
+        (d.rule.mode === "auto" || d.rule.mode === "quarantine"
+          ? "最新の収集で確認できたファイルのうち、削除ルールに当てはまるものです。同一性の確認が済んだファイルは、収集の後に元のフォルダ構成のまま退避先へ移動します（1回100ファイル・10GiBまで）。" +
+            (d.rule.mode === "auto" ? "退避から7日後に完全削除します。" : "完全削除はしません。")
           : "最新の収集で確認できたファイルのうち、削除ルールに当てはまるものです。「アラートのみ」のため削除しません。") +
         "「同一性の確認」は、ファイルID・作成日時・更新日時・容量がルールと同じ日数だけ変わっていないかを示します。削除はこの確認が済んだファイルだけが対象です。";
     }
@@ -389,7 +390,9 @@ async function refresh() {
       d.version +
       (d.retention && d.retention.rule.mode === "auto"
         ? " · 自動削除が有効"
-        : " · 調査専用");
+        : d.retention && d.retention.rule.mode === "quarantine"
+          ? " · 退避のみが有効"
+          : " · 調査専用");
     summaryRoots = d.roots;
     renderRetentionAlert(d.retention);
     const s = d.progress.schedule;
@@ -469,7 +472,8 @@ function renderRetentionAlert(a) {
   if (!show) return;
   $("retention-alert-title").textContent =
     `削除ルール（${a.label}）に当てはまるファイルが ${fmt(a.count)}件（${bytes(a.bytes)}）あります`;
-  const auto = a.rule.mode === "auto";
+  const auto = a.rule.mode === "auto" || a.rule.mode === "quarantine";
+  const label = a.rule.mode === "auto" ? "自動削除" : "退避";
   const r = a.auto;
   $("retention-alert-detail").textContent =
     `前回の確認から新しく当てはまったファイル: ${fmt(a.new_count)}件 · 確認日時: ${date(a.evaluated_at)}` +
@@ -479,10 +483,12 @@ function renderRetentionAlert(a) {
     (!auto
       ? " · アラートのみのため削除しません。"
       : r
-        ? ` · 自動削除（${date(r.at)}）: 退避 ${fmt(r.moved)}件 / 完全削除 ${fmt(r.purged)}件 / スキップ ${fmt(r.skipped + r.purge_skipped)}件` +
+        ? ` · ${label}（${date(r.at)}）: 退避 ${fmt(r.moved)}件` +
+          (a.rule.mode === "auto" ? ` / 完全削除 ${fmt(r.purged)}件` : "") +
+          ` / スキップ ${fmt(r.skipped + r.purge_skipped)}件` +
           (r.remaining ? ` / 上限のため次回以降 ${fmt(r.remaining)}件` : "") +
           (r.error ? " · " + r.error : "")
-        : " · 自動削除は次回の収集の後に行います。");
+        : ` · ${label}は次回の収集の後に行います。`);
 }
 function setView(mode) {
   view = mode;
@@ -634,7 +640,10 @@ $("retention-settings").onclick = async () => {
     $("retention-days").max = d.max_days;
     $("retention-patterns").value = rule.exclude_patterns.join("\n");
     $("retention-quarantine").value = rule.quarantine;
-    $("retention-quarantine-field").classList.toggle("hidden", rule.mode !== "auto");
+    $("retention-quarantine-field").classList.toggle(
+      "hidden",
+      rule.mode !== "auto" && rule.mode !== "quarantine",
+    );
     const excluded = new Set(rule.excluded_roots);
     $("retention-roots").innerHTML =
       summaryRoots
@@ -653,7 +662,7 @@ $("retention-settings").onclick = async () => {
 $("retention-mode").onchange = () =>
   $("retention-quarantine-field").classList.toggle(
     "hidden",
-    $("retention-mode").value !== "auto",
+    !["auto", "quarantine"].includes($("retention-mode").value),
   );
 $("retention-cancel").onclick = () => {
   $("retention-modal").classList.add("hidden");
@@ -662,11 +671,16 @@ $("retention-cancel").onclick = () => {
 $("retention-save").onclick = async () => {
   try {
     const basis = document.querySelector('[name="retention-basis"]:checked');
+    const mode = $("retention-mode").value;
     if (
-      $("retention-mode").value === "auto" &&
-      !confirm(
-        "自動削除を有効にします。収集の後に、条件を満たしたファイルを退避先へ移動し、7日後に完全削除します。よろしいですか？",
-      )
+      (mode === "auto" &&
+        !confirm(
+          "自動削除を有効にします。収集の後に、条件を満たしたファイルを退避先へ移動し、7日後に完全削除します。よろしいですか？",
+        )) ||
+      (mode === "quarantine" &&
+        !confirm(
+          "退避のみを有効にします。収集の後に、条件を満たしたファイルを元のフォルダ構成のまま退避先へ移動します（完全削除はしません）。よろしいですか？",
+        ))
     )
       return;
     const d = await api("/api/retention", {
@@ -688,8 +702,9 @@ $("retention-save").onclick = async () => {
     toast(
       d.rule.mode === "off"
         ? "削除ルールを無効にしました。"
-        : d.rule.mode === "auto"
-          ? "自動削除を有効にしました。同一性の確認が済んだファイルから、収集の後に退避します。"
+        : d.rule.mode === "auto" || d.rule.mode === "quarantine"
+          ? (d.rule.mode === "auto" ? "自動削除" : "退避のみ") +
+            "を有効にしました。同一性の確認が済んだファイルから、収集の後に退避します。"
           : "削除ルールを保存しました。次回の収集から同一性の確認を行います。",
     );
   } catch (e) {

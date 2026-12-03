@@ -181,6 +181,31 @@ class _RetentionEngine:
                     "退避先にリンク・再解析ポイントを使用できません。"
                 )
 
+    def _root_labels(self):
+        """Folder name per configured target; duplicates get a numeric suffix."""
+        targets = self.inventory.config()["targets"]
+        names = []
+        for target in targets:
+            name = os.path.basename(os.path.normpath(target))
+            if not name:  # Drive or share root such as D:\ or \server\share
+                name = "".join(c for c in target if c.isalnum()) or "root"
+            names.append(name)
+        folded = [n.casefold() for n in names]
+        return {
+            path_key(target): name if folded.count(name.casefold()) == 1 else f"{name}_{index + 1}"
+            for index, (target, name) in enumerate(zip(targets, names))
+        }
+
+    def _destination(self, day, labels, row):
+        label = labels.get(path_key(row["root"]))
+        relative = os.path.relpath(row["path"], row["root"])
+        if not label or relative.startswith("..") or os.path.isabs(relative):
+            raise UnsafeRetentionOperation("退避先のパスを決められません。")
+        destination = self.quarantine / day / label / relative
+        if not within(destination, self.quarantine):
+            raise UnsafeRetentionOperation("退避先のパスを決められません。")
+        return destination
+
     def _current(self, db, row, now):
         roots = self.inventory.selected_roots(db)
         if not any(r["id"] == row["root_id"] for r in roots):
@@ -291,11 +316,14 @@ class _RetentionEngine:
                 raise UnsafeRetentionOperation("処理上限を超えています。")
             db.execute("UPDATE plans SET status='started' WHERE id=?", (plan,))
         moved = skipped = 0
+        labels = self._root_labels()
+        day = time.strftime("%Y-%m-%d", time.localtime(now))
         for row in rows:
             item = secrets.token_hex(16)
-            destination = self.quarantine / item / "payload"
             expected = json.loads(row["fingerprint"])
             try:
+                # Keep the original layout: <quarantine>/<date>/<target name>/<relative path>.
+                destination = self._destination(day, labels, row)
                 with (
                     contextlib.closing(self.inventory.connect()) as source,
                     self._db() as db,
@@ -315,7 +343,9 @@ class _RetentionEngine:
                         raise UnsafeRetentionOperation("現在の記録を確認できません。")
                 self.quarantine.mkdir(parents=True, exist_ok=True)
                 self._validate_quarantine()
-                destination.parent.mkdir()  # Unique directory; never merge/overwrite.
+                if os.path.lexists(destination):
+                    raise UnsafeRetentionOperation("退避先に同じ名前のファイルがあります。")
+                destination.parent.mkdir(parents=True, exist_ok=True)
                 self.store.audit(actor, "retention_move_started", item)
                 with self._db() as db:
                     db.execute(
@@ -378,9 +408,11 @@ class _RetentionEngine:
                 raise UnsafeRetentionOperation("完全削除の処理上限を超えています。")
             purged = skipped = 0
             for row in rows:
-                expected_path = self.quarantine / row["id"] / "payload"
+                expected_path = Path(row["path"])
                 try:
-                    if path_key(row["path"]) != path_key(expected_path):
+                    if path_key(expected_path) == path_key(
+                        self.quarantine
+                    ) or not within(expected_path, self.quarantine):
                         raise UnsafeRetentionOperation("退避台帳のパスが一致しません。")
                     self.store.audit(actor, "retention_purge_started", row["id"])
                     db.execute(

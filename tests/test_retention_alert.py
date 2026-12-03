@@ -296,6 +296,8 @@ def test_auto_moves_after_identity_period_and_purges_after_seven_days(tmp_path):
     held = w.service.quarantine()["rows"]
     assert [r["status"] for r in held] == ["held"]
     assert held[0]["original_path"] == str(old)
+    day = time.strftime("%Y-%m-%d", time.localtime(w.clock[0]))
+    assert held[0]["path"] == str(w.quarantine / day / "share" / "部署" / "古い.txt")
     assert open(held[0]["path"], "rb").read() == b"old"
     assert alert["count"] == 0
 
@@ -363,3 +365,44 @@ def test_quarantine_view_is_empty_without_ledger(setup):
     app, client, target, state = setup
     login(client)
     assert client.get("/api/retention/quarantine").json()["rows"] == []
+
+
+@windows_only
+def test_quarantine_only_keeps_layout_and_never_purges(tmp_path):
+    w = World(tmp_path)
+    old = w.target / "営業部" / "2026" / "見積.xlsx"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"estimate")
+    w.inventory.scan(now=w.clock[0])
+    w.service.save_rule(rule(mode="quarantine", days=7, quarantine=str(w.quarantine)), "admin")
+    w.collect()
+    w.day(7)
+    assert not old.exists()
+    alert = w.service.store.get("retention_alert")
+    assert alert["auto"]["moved"] == 1 and alert["auto"]["purged"] == 0
+    day = time.strftime("%Y-%m-%d", time.localtime(w.clock[0]))
+    kept = w.quarantine / day / "share" / "営業部" / "2026" / "見積.xlsx"
+    assert kept.read_bytes() == b"estimate"
+    held = w.service.quarantine()
+    assert held["purges"] is False
+    assert [r["path"] for r in held["rows"]] == [str(kept)]
+
+    w.day(10)
+    assert kept.exists(), "quarantine-only mode never purges"
+    assert w.service.quarantine()["rows"][0]["status"] == "held"
+    assert "retention_purged" not in [r["action"] for r in w.store.audit_list()]
+
+
+@windows_only
+def test_duplicate_target_names_get_distinct_quarantine_folders(tmp_path):
+    from tamaru._retention_engine import _RetentionEngine
+
+    w = World(tmp_path)
+    a = tmp_path / "a" / "受け渡し"
+    b = tmp_path / "b" / "受け渡し"
+    a.mkdir(parents=True)
+    b.mkdir(parents=True)
+    w.inventory.save_targets([str(a), str(b)])
+    engine = _RetentionEngine(w.inventory, w.store, w.quarantine)
+    labels = engine._root_labels()
+    assert sorted(labels.values()) == ["受け渡し_1", "受け渡し_2"]

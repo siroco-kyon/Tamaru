@@ -1,7 +1,10 @@
 """Retention rule, candidate listing, nightly alert and optional auto deletion.
 
 "alert" never moves or deletes watched files. When a rule is enabled the file
-identity is recorded after each collection. "auto" additionally moves files
+identity is recorded after each collection. "quarantine" moves files
+whose identity was unchanged for the whole retention period into the
+quarantine folder (keeping the folder layout) and never purges them. "auto"
+additionally purges quarantined files 7 days later. Both move files
 whose identity was unchanged for the whole retention period into the
 quarantine folder (within per-run limits) and purges them 7 days later.
 """
@@ -28,7 +31,8 @@ from ._retention_engine import (
 from ._retention_files import UnsafeRetentionOperation
 
 MAX_RETENTION_DAYS = 3650
-MODES = ("off", "alert", "auto")
+MODES = ("off", "alert", "quarantine", "auto")
+MOVING_MODES = ("quarantine", "auto")
 # Auto mode stops (alert only) when candidates jump this much since last night.
 SURGE_FACTOR = 3
 SURGE_MINIMUM = 100
@@ -49,7 +53,7 @@ def validate_rule(rule):
         raise ValueError("削除ルールの項目が正しくありません。")
     clean = {**DEFAULT_RULE, **rule}
     if clean["mode"] not in MODES:
-        raise ValueError("削除ルールの動作は「無効」「アラートのみ」「自動削除」から指定してください。")
+        raise ValueError("削除ルールの動作は「無効」「アラートのみ」「退避のみ」「自動削除」から指定してください。")
     if clean["basis"] not in BASES:
         raise ValueError("日数の基準が正しくありません。")
     days = clean["days"]
@@ -81,8 +85,8 @@ def validate_rule(rule):
     clean["quarantine"] = os.path.normpath(quarantine.strip()) if quarantine.strip() else ""
     if clean["quarantine"] and not os.path.isabs(clean["quarantine"]):
         raise ValueError("退避先は絶対パスで指定してください。")
-    if clean["mode"] == "auto" and not clean["quarantine"]:
-        raise ValueError("自動削除には退避先のフォルダを指定してください。")
+    if clean["mode"] in MOVING_MODES and not clean["quarantine"]:
+        raise ValueError("退避のみ・自動削除には退避先のフォルダを指定してください。")
     return clean
 
 
@@ -124,7 +128,7 @@ class RetentionService:
 
     def save_rule(self, rule, actor):
         clean = validate_rule(rule)
-        if clean["mode"] == "auto":
+        if clean["mode"] in MOVING_MODES:
             # Fail early: Windows only, absolute, no overlap with targets/tool/links.
             try:
                 self._engine(clean)
@@ -414,8 +418,9 @@ class RetentionService:
             self.store.audit(actor, "retention_auto_skipped", result["error"])
             return result
         engine = self._engine(rule)
-        purge = engine.purge_due(actor, lock_held=lock_held)
-        result.update(purged=purge["purged"], purge_skipped=purge["skipped"])
+        if rule["mode"] == "auto":
+            purge = engine.purge_due(actor, lock_held=lock_held)
+            result.update(purged=purge["purged"], purge_skipped=purge["skipped"])
         allowed, result["remaining"] = self._auto_selection(rule, self.clock(), engine.policy)
         if allowed:
             plan = engine.prepare(actor, allowed=allowed, lock_held=lock_held)
@@ -445,7 +450,7 @@ class RetentionService:
             "retention_evaluated",
             f"{alert['count']}件 / 新規{alert['new_count']}件",
         )
-        if rule["mode"] == "auto":
+        if rule["mode"] in MOVING_MODES:
             if not complete:
                 auto = {"at": self.clock(), "moved": 0, "skipped": 0, "purged": 0, "purge_skipped": 0, "remaining": 0,
                         "error": "収集に未確認の対象があったため、自動削除を見送りました。"}
@@ -472,7 +477,7 @@ class RetentionService:
         """Read-only view of the quarantine ledger."""
         path = self.inventory.state / "retention.sqlite3"
         if not path.exists():
-            return {"rows": [], "quarantine_days": RetentionPolicy().quarantine_days}
+            return {"rows": [], "quarantine_days": RetentionPolicy().quarantine_days, "purges": self.rule()["mode"] == "auto"}
         with contextlib.closing(sqlite3.connect(path, timeout=30)) as db:
             db.row_factory = sqlite3.Row
             exists = db.execute(
@@ -492,4 +497,4 @@ class RetentionService:
         days = RetentionPolicy().quarantine_days
         for row in rows:
             row["purge_after"] = row["moved"] + days * DAY
-        return {"rows": rows, "quarantine_days": days}
+        return {"rows": rows, "quarantine_days": days, "purges": self.rule()["mode"] == "auto"}

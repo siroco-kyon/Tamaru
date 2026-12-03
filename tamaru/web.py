@@ -69,7 +69,7 @@ class Configuration(BaseModel):
 
 class RetentionRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    mode: str = Field(pattern=r"^(off|alert|auto)$")
+    mode: str = Field(pattern=r"^(off|alert|quarantine|auto)$")
     basis: str = Field(pattern=r"^(first_seen|modified)$")
     days: int = Field(ge=MIN_RETENTION_DAYS, le=MAX_RETENTION_DAYS)
     excluded_roots: list[str] = Field(default_factory=list, max_length=100)
@@ -259,6 +259,7 @@ def create_app(
         return {
             **DeletionService.status(),
             "auto": collector.retention.rule()["mode"] == "auto",
+            "quarantine_only": collector.retention.rule()["mode"] == "quarantine",
         }
 
     @app.post("/api/logout")

@@ -22,7 +22,7 @@
           受け渡しフォルダにある<br />ファイルの量と経過日数を<br />ひとつの画面で確認。
         </div>
         <div class="side-bottom">
-          ファイルの中身は読みません。<br />削除・移動は「自動削除」を<br />選んだ場合だけ行います。
+          ファイルの中身は読みません。<br />移動・削除は削除ルールで<br />選んだ場合だけ行います。
         </div>
       </aside>
       <main>
@@ -55,7 +55,7 @@
           <span class="notice-icon">i</span>
           <p>
             <strong>標準は調査専用です。</strong>
-            既存ファイルは初回の収集で0日から記録します。削除ルールを設定すると該当ファイルをアラートで知らせます。「自動削除」を選んだ場合だけ、収集の後に条件を満たしたファイルを退避先へ移動し、7日後に完全削除します。
+            既存ファイルは初回の収集で0日から記録します。削除ルールを設定すると該当ファイルをアラートで知らせます。「退避のみ」「自動削除」を選んだ場合だけ、収集の後に条件を満たしたファイルを退避先へ移動します。「自動削除」では退避から7日後に完全削除します。
           </p>
         </div>
         <section class="stats" aria-label="全体の集計">
@@ -424,12 +424,13 @@
       <div class="modal">
         <h2 id="retention-title">削除ルール</h2>
         <p class="subtitle">
-          毎日の収集の後に、ルールに当てはまるファイルを確認してアラートを出します。「自動削除」を選んだ場合だけ、条件を満たしたファイルを退避先へ移動し、7日後に完全削除します。
+          毎日の収集の後に、ルールに当てはまるファイルを確認してアラートを出します。「退避のみ」「自動削除」では、条件を満たしたファイルを元のフォルダ構成のまま退避先へ移動します。完全削除（退避から7日後）は「自動削除」の場合だけです。
         </p>
         <label for="retention-mode">動作</label>
         <select id="retention-mode">
           <option value="off">無効</option>
           <option value="alert">アラートのみ</option>
+          <option value="quarantine">退避のみ（削除しない）</option>
           <option value="auto">自動削除（退避して7日後に完全削除）</option>
         </select>
         <label>日数の基準</label>
@@ -448,14 +449,14 @@
           <span>日を超えたファイル</span>
         </div>
         <div id="retention-quarantine-field" class="hidden">
-          <label for="retention-quarantine">退避先のフォルダ（自動削除で使用）</label>
+          <label for="retention-quarantine">退避先のフォルダ（退避のみ・自動削除で使用）</label>
           <input
             id="retention-quarantine"
             spellcheck="false"
             placeholder="D:\Tamaru退避"
           />
           <p class="help">
-            収集対象と重ならない絶対パスを指定します。対象と同じドライブ（ボリューム）にある必要があります。1回の処理は100ファイル・10GiBまでで、残りは次回以降に回します。退避から7日間は退避先に残ります。
+            収集対象と重ならない絶対パスを指定します。対象と同じドライブ（ボリューム）にある必要があります。「退避先\退避日\対象フォルダ名\元の相対パス」の形で、元のフォルダ構成のまま移動します。1回の処理は100ファイル・10GiBまでで、残りは次回以降に回します。
           </p>
         </div>
         <label>ルールを適用する対象フォルダ</label>
